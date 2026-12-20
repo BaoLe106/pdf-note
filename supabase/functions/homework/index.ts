@@ -32,6 +32,7 @@ async function syncNotes(owner:string){
  checked(await db.from('practice_settings').update({synced_at:new Date().toISOString(),sync_requested:false,sync_error:null}).eq('owner_id',owner));
 }
 async function generate(owner:string,cycle:any){
+ if(!checked(await db.from('practice_settings').select('generation_enabled').eq('owner_id',owner).single()).generation_enabled)return;
  const exercises=checked(await db.from('practice_exercises').select('position,content').eq('cycle_id',cycle.id).order('position'));
  if(exercises.length===TOTAL){checked(await db.from('practice_cycles').update({status:'ready',error:null}).eq('id',cycle.id));return;}
  const plan=batchPlan(Math.floor(exercises.length/5));
@@ -58,8 +59,7 @@ async function generate(owner:string,cycle:any){
  const values=validateExercises(result,new Set(selected.map(s=>s.source_key)),plan.format);
  // Source membership alone isn't enough: verify the suggested term is actually in that source.
  for(const e of values)for(const v of e.suggested_vocab){const s=selected.find(s=>s.source_key===v.source_key);if(!s?.content.includes(v.term))throw new Error('Suggested term was not present in its source');v.source_label=s.label;}
- checked(await db.from('practice_exercises').upsert(values.map((content:any,i:number)=>({cycle_id:cycle.id,position:plan.start+i,content:{...content,format:plan.format,format_label:plan.label}})),{onConflict:'cycle_id,position'}));
- checked(await db.from('practice_cycles').update({status:plan.start+4===TOTAL?'ready':'generating',error:null,failures:0}).eq('id',cycle.id));
+ checked(await db.rpc('practice_publish_batch',{p_owner:owner,p_cycle:cycle.id,p_exercises:values.map((content:any,i:number)=>({position:plan.start+i,content:{...content,format:plan.format,format_label:plan.label}}))}));
 }
 async function work(owner:string){
  const cycleId=checked(await db.rpc('practice_cycle',{p_owner:owner}));const token=crypto.randomUUID();
@@ -68,6 +68,7 @@ async function work(owner:string){
  try{
   const settings=checked(await db.from('practice_settings').select('*').eq('owner_id',owner).single());
   if(settings.sync_requested||!settings.synced_at||Date.now()-Date.parse(settings.synced_at)>86400000)await syncNotes(owner);
+  if(!settings.generation_enabled)return {paused:true};
   cycle=checked(await db.from('practice_cycles').select('*').eq('id',cycleId).single());
   if(cycle.status!=='ready'&&cycle.status!=='failed')await generate(owner,cycle);
   return {ok:true};
@@ -138,16 +139,26 @@ Deno.serve(async req=>{
   if(action==='dashboard'){
    const current=checked(await db.rpc('practice_cycle',{p_owner:owner}));
    const cycles=checked(await db.from('practice_cycles').select('id,starts_on,ends_on,status,error').eq('owner_id',owner).order('starts_on',{ascending:false}));
-   const id=body.cycle_id?uuid(body.cycle_id):current;if(!cycles.some((c:any)=>c.id===id))throw new Fault('Cycle unavailable.',404);
-   const exercises=checked(await db.from('practice_exercises').select('*').eq('cycle_id',id).order('position'));
+   const id=body.cycle_id?uuid(body.cycle_id):current;if(id&&!cycles.some((c:any)=>c.id===id))throw new Fault('Cycle unavailable.',404);
+   const exercises=id?checked(await db.from('practice_exercises').select('*').eq('cycle_id',id).order('position')):[];
    const drafts=exercises.length?checked(await db.from('practice_drafts').select('*').eq('owner_id',owner).in('exercise_id',exercises.map((e:any)=>e.id))):[];
-   const settings=checked(await db.from('practice_settings').select('synced_at,sync_error,sheet_synced_at,sheet_status,image_total,image_processed').eq('owner_id',owner).single());
+   const settings=checked(await db.from('practice_settings').select('generation_enabled,synced_at,sync_error,sheet_synced_at,sheet_status,image_total,image_processed').eq('owner_id',owner).single());
    const recent=checked(await db.from('practice_attempts').select('id,exercise_id,feedback,created_at').eq('owner_id',owner).eq('status','ready').order('created_at',{ascending:false}).limit(30));
    const sourceRows=await rows('practice_sources',owner);
-   if(cycles.find((c:any)=>c.id===current)?.status==='generating')background(work(owner));
+   if(settings.generation_enabled&&cycles.find((c:any)=>c.id===current)?.status==='generating')background(work(owner));
    return json({current,selected:id,cycles,exercises,drafts,settings,recent,source_counts:{pdf:sourceRows.filter(s=>s.origin==='pdf').length,sheet:sourceRows.filter(s=>s.origin==='sheet').length,image:sourceRows.filter(s=>s.origin==='image').length}});
   }
-  if(action==='retry'){checked(await db.from('practice_cycles').update({status:'generating',failures:0,error:null}).eq('owner_id',owner).eq('status','failed'));background(work(owner));return json({ok:true});}
+  if(action==='set-generation'){
+   if(typeof body.enabled!=='boolean')throw new Fault('Choose whether exercise generation is enabled.');
+   const settings=checked(await db.from('practice_settings').update({generation_enabled:body.enabled}).eq('owner_id',owner).select('generation_enabled').single());
+   if(settings.generation_enabled)background(work(owner));
+   return json(settings);
+  }
+  if(action==='retry'){
+   const settings=checked(await db.from('practice_settings').select('generation_enabled').eq('owner_id',owner).single());
+   if(!settings.generation_enabled)throw new Fault('Exercise generation is paused. Enable it to prepare new exercises.',409);
+   checked(await db.from('practice_cycles').update({status:'generating',failures:0,error:null}).eq('owner_id',owner).eq('status','failed'));background(work(owner));return json({ok:true});
+  }
   if(action==='sync-notes'){checked(await db.from('practice_settings').update({sync_requested:true}).eq('owner_id',owner));background(work(owner));return json({ok:true});}
   if(action==='save'){
    const saved=checked(await db.rpc('practice_save',{p_owner:owner,p_exercise:uuid(body.exercise_id),p_answer:text(body.answer,6000),p_revision:body.revision,p_complete:body.complete===true}));

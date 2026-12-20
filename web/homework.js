@@ -1,7 +1,7 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/+esm';
 const $=id=>document.getElementById(id),config=window.PDF_NOTE_CONFIG;
 const client=createClient(config.supabaseUrl,config.supabaseAnonKey,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});
-let data=null,current=null,session=null,drafts=new Map(),dirty=false,saveTimer,pollTimer,reviewTimer,toastTimer,saveQueue=Promise.resolve(),loading=false,reviewBusy=false,screen='home',epoch=0;
+let data=null,current=null,session=null,drafts=new Map(),dirty=false,saveTimer,pollTimer,reviewTimer,toastTimer,saveQueue=Promise.resolve(),loading=false,reviewBusy=false,screen='home',epoch=0,generationChanging=false;
 const el=(tag,text,className)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(className)n.className=className;return n;};
 function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000);}
 function bilingual(parent,zh,en){parent.append(el('p',zh),el('p',en,'muted'));}
@@ -14,8 +14,31 @@ async function api(action,body={}){
 const completed=()=>data?.exercises.filter(e=>drafts.get(e.id)?.completed_at).length||0;
 function view(name){screen=name;for(const v of ['home','practice','progress','vocab'])$('hw-'+v).hidden=v!==name;document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab===(name==='practice'?'home':name))));if(name==='home')renderTasks();if(name==='progress')renderProgress();if(name==='vocab')renderVocab();}
 async function navigate(name){await saveDraft();clearTimeout(reviewTimer);view(name);if(name!=='practice')history.replaceState(null,'',location.pathname+location.search);}
+function renderGeneration(){
+ const button=$('hw-generation-toggle');
+ button.disabled=!data||loading||generationChanging;
+ if(!data)return;
+ const enabled=data.settings.generation_enabled;
+ button.setAttribute('aria-checked',String(enabled));
+ button.textContent=generationChanging?'Saving… / 儲存中…':enabled?'On · Pause / 已開啟 · 暫停':'Off · Enable / 已暫停 · 開啟';
+ $('hw-generation-state').textContent=enabled?'New exercises every two weeks. / 每兩週產生新練習。':'Generation paused. Practise at your own pace. / 已暫停產生新題，按自己的步調練習。';
+ const cycle=data.cycles.find(c=>c.id===data.selected);
+ $('hw-generation').textContent=cycle?.status==='ready'?'60 exercises ready / 60 題已備妥':enabled?`${data.exercises.length} / 60 prepared / 題已備妥。You can start with the available exercises. / 可先練習已備妥的題目。`:`${data.exercises.length} exercises available / 題練習可使用。`;
+ $('hw-retry').hidden=!enabled||cycle?.status!=='failed';
+}
+async function toggleGeneration(){
+ if(!data||loading||generationChanging)return;
+ generationChanging=true;renderGeneration();
+ try{
+  const result=await api('set-generation',{enabled:!data.settings.generation_enabled});
+  data.settings.generation_enabled=result.generation_enabled;
+  clearTimeout(pollTimer);
+  toast(result.generation_enabled?'Exercise generation enabled / 已開啟產生新練習':'Exercise generation paused. AI feedback stays available. / 已暫停產生新練習，AI 回饋仍可使用。');
+ }finally{generationChanging=false;renderGeneration();}
+ await refresh();
+}
 async function refresh(){
- if(!session||loading)return;loading=true;const generation=epoch;if(!data)$('hw-status').textContent='Loading your practice… / 正在載入練習…';
+ if(!session||loading||generationChanging)return;loading=true;renderGeneration();const generation=epoch;if(!data)$('hw-status').textContent='Loading your practice… / 正在載入練習…';
  try{
   const selected=new URLSearchParams(location.search).get('cycle');const result=await api('dashboard',selected?{cycle_id:selected}:{});if(generation!==epoch)return;
   data=result;for(const d of data.drafts){if(d.exercise_id!==current?.id||!dirty){
@@ -23,13 +46,12 @@ async function refresh(){
    drafts.set(d.exercise_id,d);
   }}
   const cycle=data.cycles.find(c=>c.id===data.selected);$('hw-cycle').replaceChildren(...data.cycles.map(c=>{const option=el('option',`${c.starts_on} – ${c.ends_on}`);option.value=c.id;option.selected=c.id===data.selected;return option;}));
-  $('hw-generation').textContent=cycle.status==='ready'?'60 exercises ready / 60 題已備妥':`${data.exercises.length} / 60 prepared / 題已備妥。You can start with the available exercises. / 可先練習已備妥的題目。`;
-  $('hw-retry').hidden=cycle.status!=='failed';$('hw-status').textContent=cycle.error||data.settings.sync_error||'';
+  $('hw-status').textContent=(data.settings.generation_enabled&&cycle?.error)||data.settings.sync_error||'';
   $('hw-sources').textContent=`PDF notes / 筆記：${data.source_counts.pdf}\nSheet rows / 試算表資料列：${data.source_counts.sheet}\nImages read / 已讀取圖片：${data.source_counts.image}`;$('hw-sources').style.whiteSpace='pre-line';
   $('hw-images').textContent=`圖片處理 ${data.settings.image_processed} / ${data.settings.image_total} · ${data.settings.sheet_status==='ready'?'同步完成 / Synced':'同步中 / Import pending'}. Sheet sync runs daily. / 試算表每日同步。`;
   renderTasks();if(screen==='progress')renderProgress();if(screen==='vocab')renderVocab();
-  clearTimeout(pollTimer);if(data.cycles.find(c=>c.id===data.current)?.status==='generating')pollTimer=setTimeout(refresh,15000);
- }catch(e){if(generation===epoch)$('hw-status').textContent=e.message;}finally{loading=false;}
+  clearTimeout(pollTimer);if(data.settings.generation_enabled&&data.cycles.find(c=>c.id===data.current)?.status==='generating')pollTimer=setTimeout(refresh,15000);
+ }catch(e){if(generation===epoch)$('hw-status').textContent=e.message;}finally{loading=false;renderGeneration();}
 }
 function renderTasks(){
  if(!data)return;const count=completed();$('hw-completion').textContent=`${count} / 60 practised · 已練習`;$('hw-meter').value=count;$('hw-continue').disabled=!data.exercises.length;$('hw-continue').textContent=count?'Continue / 繼續練習 →':'Start practice / 開始練習 →';
@@ -92,6 +114,7 @@ $('hw-complete').onclick=safely(async()=>{await saveDraft(true);toast('Practice 
 $('hw-next').onclick=safely(async()=>{const next=data.exercises.find(e=>e.position===current.position+1);if(next)await openExercise(next);else await navigate('home');});
 $('hw-hint-toggle').onclick=()=>{$('hw-hint').hidden=!$('hw-hint').hidden;$('hw-hint-toggle').setAttribute('aria-expanded',String(!$('hw-hint').hidden));};
 $('hw-refresh').onclick=safely(async()=>{await saveDraft();await refresh();});
+$('hw-generation-toggle').onclick=safely(toggleGeneration);
 $('hw-retry').onclick=safely(async()=>{await api('retry');await refresh();});
 $('hw-sync').onclick=safely(async()=>{await api('sync-notes');toast('PDF note sync requested / 已要求同步 PDF 筆記');await refresh();});
 $('hw-cycle').onchange=safely(async()=>{await saveDraft();current=null;drafts=new Map();history.replaceState(null,'',location.pathname+'?cycle='+$('hw-cycle').value);await refresh();view('home');});
